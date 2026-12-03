@@ -59,6 +59,123 @@ var _ = Describe("Check", func() {
 		}
 	}
 
+	Describe("pinning a digest", func() {
+		var registry *ghttp.Server
+
+		BeforeEach(func() {
+			registry = ghttp.NewServer()
+
+			req.Source = resource.Source{
+				Repository: registry.Addr() + "/fake-image",
+				Tag:        "latest",
+				Digest:     LATEST_FAKE_DIGEST,
+			}
+		})
+
+		AfterEach(func() {
+			registry.Close()
+		})
+
+		JustBeforeEach(check)
+
+		Context("when the registry has the digest", func() {
+			BeforeEach(func() {
+				registry.AppendHandlers(
+					ghttp.CombineHandlers(
+						ghttp.VerifyRequest("GET", "/v2/"),
+						ghttp.RespondWith(http.StatusOK, `welcome to zombocom`),
+					),
+					ghttp.CombineHandlers(
+						ghttp.VerifyRequest("HEAD", "/v2/fake-image/manifests/"+LATEST_FAKE_DIGEST),
+						ghttp.RespondWith(http.StatusOK, ``, LATEST_FAKE_HEADERS),
+					),
+				)
+			})
+
+			It("returns only the pinned digest, labelled with the tag", func() {
+				Expect(actualErr).ToNot(HaveOccurred())
+				Expect(res).To(Equal([]resource.Version{
+					{Tag: "latest", Digest: LATEST_FAKE_DIGEST},
+				}))
+			})
+
+			Context("with a cursor version at another digest", func() {
+				BeforeEach(func() {
+					req.Version = &resource.Version{Digest: OLDER_FAKE_DIGEST}
+				})
+
+				It("still returns only the pinned digest", func() {
+					Expect(actualErr).ToNot(HaveOccurred())
+					Expect(res).To(Equal([]resource.Version{
+						{Tag: "latest", Digest: LATEST_FAKE_DIGEST},
+					}))
+				})
+			})
+		})
+
+		Context("when the registry does not have the digest", func() {
+			BeforeEach(func() {
+				registry.AppendHandlers(
+					ghttp.CombineHandlers(
+						ghttp.VerifyRequest("GET", "/v2/"),
+						ghttp.RespondWith(http.StatusOK, `welcome to zombocom`),
+					),
+					ghttp.CombineHandlers(
+						ghttp.VerifyRequest("HEAD", "/v2/fake-image/manifests/"+LATEST_FAKE_DIGEST),
+						ghttp.RespondWith(http.StatusNotFound, nil),
+					),
+				)
+			})
+
+			It("returns no versions", func() {
+				Expect(actualErr).ToNot(HaveOccurred())
+				Expect(res).To(BeEmpty())
+			})
+		})
+
+		Context("when the digest is malformed", func() {
+			BeforeEach(func() {
+				req.Source.Digest = "sha256:not-a-digest"
+			})
+
+			It("exits non-zero without calling the registry", func() {
+				Expect(actualErr).To(HaveOccurred())
+				Expect(registry.ReceivedRequests()).To(BeEmpty())
+			})
+		})
+
+		Context("without a tag", func() {
+			BeforeEach(func() {
+				req.Source.Tag = ""
+			})
+
+			It("exits non-zero without calling the registry", func() {
+				Expect(actualErr).To(HaveOccurred())
+				Expect(registry.ReceivedRequests()).To(BeEmpty())
+			})
+		})
+
+		Context("when combined with tag_regex", func() {
+			BeforeEach(func() {
+				req.Source.Regex = ".*"
+			})
+
+			It("exits non-zero", func() {
+				Expect(actualErr).To(HaveOccurred())
+			})
+		})
+
+		Context("when combined with semver_constraint", func() {
+			BeforeEach(func() {
+				req.Source.SemverConstraint = "1.x"
+			})
+
+			It("exits non-zero", func() {
+				Expect(actualErr).To(HaveOccurred())
+			})
+		})
+	})
+
 	Describe("tracking a single tag", func() {
 		JustBeforeEach(check)
 

@@ -55,6 +55,10 @@ func (c *Check) Execute() error {
 		logrus.SetLevel(logrus.DebugLevel)
 	}
 
+	if err := validateDigest(req.Source); err != nil {
+		return err
+	}
+
 	if req.Source.AwsRegion != "" {
 		if !req.Source.AuthenticateToECR() {
 			return fmt.Errorf("cannot authenticate with ECR")
@@ -115,7 +119,9 @@ func check(source resource.Source, from *resource.Version) (resource.CheckRespon
 		OS:           platform.OS,
 	}))
 
-	if source.Tag != "" {
+	if source.Digest != "" {
+		return checkDigest(repo, source, opts...)
+	} else if source.Tag != "" {
 		return checkTag(repo.Tag(source.Tag.String()), from, opts...)
 	} else if source.Regex != "" {
 		return checkRepositoryRegex(repo, source, opts...)
@@ -382,6 +388,45 @@ type TagVersions []TagVersion
 func (vs TagVersions) Len() int           { return len(vs) }
 func (vs TagVersions) Less(i, j int) bool { return vs[i].Version.LessThan(vs[j].Version) }
 func (vs TagVersions) Swap(i, j int)      { vs[i], vs[j] = vs[j], vs[i] }
+
+// validateDigest rejects a bad digest pin before any registry request.
+func validateDigest(source resource.Source) error {
+	if source.Digest == "" {
+		return nil
+	}
+
+	if source.Tag == "" {
+		return fmt.Errorf("digest requires tag to be set")
+	}
+
+	if source.Regex != "" || source.SemverConstraint != "" {
+		return fmt.Errorf("digest cannot be combined with tag_regex or semver_constraint")
+	}
+
+	if _, err := v1.NewHash(source.Digest); err != nil {
+		return fmt.Errorf("invalid digest %q: %w", source.Digest, err)
+	}
+
+	return nil
+}
+
+// checkDigest reports the pinned digest as the only version, once the
+// registry confirms it exists. tag is passed through as the version's tag
+// and is not looked up.
+func checkDigest(repo name.Repository, source resource.Source, opts ...remote.Option) (resource.CheckResponse, error) {
+	_, found, err := headOrGet(repo.Digest(source.Digest), opts...)
+	if err != nil {
+		return resource.CheckResponse{}, fmt.Errorf("get remote image: %w", err)
+	}
+
+	if !found {
+		return resource.CheckResponse{}, nil
+	}
+
+	return resource.CheckResponse{
+		{Tag: source.Tag.String(), Digest: source.Digest},
+	}, nil
+}
 
 func checkTag(tag name.Tag, version *resource.Version, opts ...remote.Option) (resource.CheckResponse, error) {
 	digest, found, err := headOrGet(tag, opts...)

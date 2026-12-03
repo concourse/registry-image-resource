@@ -58,6 +58,10 @@ func (o *Out) Execute() error {
 		logrus.SetLevel(logrus.DebugLevel)
 	}
 
+	if req.Source.Digest != "" {
+		return fmt.Errorf("digest pins an existing image and cannot be used with put")
+	}
+
 	if len(o.args) < 2 {
 		return fmt.Errorf("destination path not specified")
 	}

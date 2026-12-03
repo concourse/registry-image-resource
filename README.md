@@ -89,6 +89,20 @@ differences:
     </td>
   </tr>
   <tr>
+    <td><code>digest</code> <em>(Optional)</em></td>
+    <td>
+    Pin to a single image digest, e.g.
+    <code>sha256:5f640aeb8b78e9876546a9d06b928d2ad0c6e51900bcba10ff4e12dc57f6f265</code>.
+    <code>check</code> only ever reports this digest, so nothing changes
+    when tags move. Use it to pin a
+    <a href="https://concourse-ci.org/resource-types.html">resource type</a>,
+    which has no <code>version</code> field. Requires <code>tag</code>,
+    which labels the version and is not looked up. Cannot be combined
+    with <code>tag_regex</code> or <code>semver_constraint</code>, or used
+    with <code>put</code>.
+    </td>
+  </tr>
+  <tr>
     <td><code>tag_regex</code> <em>(Optional)</em></td>
     <td>
     Instead of monitoring semver tags, monitor for tags based on a regex provided.
@@ -560,6 +574,12 @@ The ACR token-exchange calls honour the same custom CA pool used for registry
 operations, so the resource will trust the re-signed certificates.
 
 ## Behavior
+
+### `check` Step (`check` script) with `digest`: report the pinned digest
+
+Reports the digest configured in `source`, labelled with `tag`, as the only
+version, once the registry confirms it exists. If the registry does not have
+the digest, no versions are reported. Moving `tag` changes nothing.
 
 ### `check` Step (`check` script) with `tag`: discover new digests for the tag
 

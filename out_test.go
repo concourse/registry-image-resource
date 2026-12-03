@@ -94,6 +94,20 @@ var _ = Describe("Out", func() {
 		time.Sleep(time.Second)
 	})
 
+	Context("when source pins a digest", func() {
+		BeforeEach(func() {
+			req.Source = resource.Source{
+				Repository: "some/fake-image",
+				Digest:     LATEST_FAKE_DIGEST,
+			}
+		})
+
+		It("exits non-zero and returns an error", func() {
+			Expect(actualErr).To(HaveOccurred())
+			Expect(actualErrOutput).To(ContainSubstring("cannot be used with put"))
+		})
+	})
+
 	Context("pushing an OCI image tarball to dockerhub", func() {
 		var randomImage v1.Image
 
