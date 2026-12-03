@@ -5,14 +5,13 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"runtime"
-	"strings"
 
-	"github.com/concourse/go-archive/tarfs"
+	"github.com/containerd/containerd/v2/pkg/archive"
 	"github.com/fatih/color"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/klauspost/compress/zstd"
@@ -21,22 +20,29 @@ import (
 	"github.com/vbauerster/mpb/v8/decor"
 )
 
-const whiteoutPrefix = ".wh."
-const whiteoutOpaqueDir = whiteoutPrefix + whiteoutPrefix + ".opq"
-
 func unpackImage(dest string, img v1.Image, debug bool, out io.Writer) error {
 	layers, err := img.Layers()
 	if err != nil {
 		return err
 	}
 
-	chown := os.Getuid() == 0
+	if err := os.MkdirAll(dest, 0755); err != nil {
+		return err
+	}
+
+	opts := []archive.ApplyOpt{archive.WithFilter(func(hdr *tar.Header) (bool, error) {
+		return hdr.Typeflag != tar.TypeBlock && hdr.Typeflag != tar.TypeChar, nil
+	})}
+	if os.Getuid() != 0 || runtime.GOOS == "windows" {
+		opts = append(opts, archive.WithNoSameOwner())
+	}
 
 	if debug {
 		out = io.Discard
 	}
 
 	progress := mpb.New(mpb.WithOutput(out), mpb.WithAutoRefresh(), mpb.ForceTTY())
+	defer progress.Shutdown()
 
 	bars := make([]*mpb.Bar, len(layers))
 
@@ -58,136 +64,43 @@ func unpackImage(dest string, img v1.Image, debug bool, out io.Writer) error {
 		)
 	}
 
-	// iterate over layers in reverse order; no need to write things files that
-	// are modified by later layers anyway
 	for i, layer := range layers {
 		logrus.Debugf("extracting layer %d of %d", i+1, len(layers))
 
-		err := extractLayer(dest, layer, bars[i], chown)
+		err := extractLayer(dest, layer, bars[i], opts...)
 		if err != nil {
 			return err
 		}
 	}
-
-	progress.Shutdown()
 
 	return nil
 }
 
-func extractLayer(dest string, layer v1.Layer, bar *mpb.Bar, chown bool) error {
+func extractLayer(dest string, layer v1.Layer, bar *mpb.Bar, opts ...archive.ApplyOpt) (err error) {
 	defer bar.SetTotal(-1, true)
 
-	lyr, err := layer.Compressed()
+	compressed, err := layer.Compressed()
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if closeErr := compressed.Close(); err == nil {
+			err = closeErr
+		}
+	}()
 
-	tr, crc, err := compressionReader(lyr, bar)
+	reader, closeDecoder, err := compressionReader(compressed, bar)
 	if err != nil {
 		return err
 	}
-
-	for {
-		hdr, err := tr.Next()
-		if err == io.EOF {
-			break
+	defer func() {
+		if closeErr := closeDecoder(); err == nil {
+			err = closeErr
 		}
+	}()
 
-		if err != nil {
-			return err
-		}
-
-		path := filepath.Join(dest, filepath.Clean(hdr.Name))
-		base := filepath.Base(path)
-		dir := filepath.Dir(path)
-
-		log := logrus.WithFields(logrus.Fields{
-			"Name": hdr.Name,
-		})
-
-		log.Debug("unpacking")
-
-		if base == whiteoutOpaqueDir {
-			fi, err := os.Lstat(dir)
-			if err != nil && !os.IsNotExist(err) {
-				return err
-			}
-
-			log.Debugf("removing contents of %s", dir)
-
-			if err := os.RemoveAll(dir); err != nil {
-				return err
-
-			}
-			if err := os.Mkdir(dir, fi.Mode()&os.ModePerm); err != nil {
-				return err
-			}
-
-			if runtime.GOOS != "windows" && chown {
-				err = os.Lchown(dir, hdr.Uid, hdr.Gid)
-				if err != nil {
-					return err
-				}
-			}
-			continue
-		} else if name, found := strings.CutPrefix(base, whiteoutPrefix); found {
-			// layer has marked a file as deleted
-			removedPath := filepath.Join(dir, name)
-
-			log.Debugf("removing %s", removedPath)
-
-			err := os.RemoveAll(removedPath)
-			if err != nil {
-				return nil
-			}
-
-			continue
-		}
-
-		if hdr.Typeflag == tar.TypeBlock || hdr.Typeflag == tar.TypeChar {
-			// devices can't be created in a user namespace
-			log.Debugf("skipping device %s", hdr.Name)
-			continue
-		}
-
-		if hdr.Typeflag == tar.TypeSymlink {
-			log.Debugf("symlinking to %s", hdr.Linkname)
-		}
-
-		if hdr.Typeflag == tar.TypeLink {
-			log.Debugf("hardlinking to %s", hdr.Linkname)
-		}
-
-		if fi, err := os.Lstat(path); err == nil {
-			if fi.IsDir() && hdr.Name == "." {
-				continue
-			}
-
-			if !(fi.IsDir() && hdr.Typeflag == tar.TypeDir) {
-				log.Debugf("removing existing path")
-				if err := os.RemoveAll(path); err != nil {
-					return err
-				}
-			}
-		}
-
-		if err := tarfs.ExtractEntry(hdr, dest, tr, chown); err != nil {
-			log.Debugf("extracting")
-			return err
-		}
-	}
-
-	err = crc()
-	if err != nil {
-		return err
-	}
-
-	err = lyr.Close()
-	if err != nil {
-		return err
-	}
-
-	return nil
+	_, err = archive.Apply(context.Background(), dest, reader, opts...)
+	return err
 }
 
 type compressReaderClose func() error
@@ -199,7 +112,7 @@ var (
 	gzipMagic = []byte{0x1f, 0x8b}
 )
 
-// compressionReader returns a tar.Reader over the (possibly compressed) layer.
+// compressionReader returns a reader over the uncompressed layer tar stream.
 //
 // It detects the compression from the layer's own leading bytes rather than
 // trusting the declared media type. Builders and registries don't always label
@@ -208,7 +121,7 @@ var (
 // which a media-type switch mis-routes to gzip and fails with
 // "gzip: invalid header". Sniffing the magic bytes handles gzip, zstd, and
 // uncompressed tar regardless of how the layer is labeled.
-func compressionReader(layer io.ReadCloser, bar *mpb.Bar) (*tar.Reader, compressReaderClose, error) {
+func compressionReader(layer io.ReadCloser, bar *mpb.Bar) (io.Reader, compressReaderClose, error) {
 	var cr io.Reader
 	var crc func() error
 
@@ -246,7 +159,5 @@ func compressionReader(layer io.ReadCloser, bar *mpb.Bar) (*tar.Reader, compress
 		crc = func() error { return nil }
 	}
 
-	tr := tar.NewReader(cr)
-
-	return tr, crc, nil
+	return cr, crc, nil
 }

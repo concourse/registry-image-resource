@@ -1,22 +1,28 @@
 package resource_test
 
 import (
+	"archive/tar"
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/registry"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -209,6 +215,58 @@ var _ = Describe("In", func() {
 			Expect(ok).To(BeTrue())
 			Expect(sys.Uid).To(Equal(uint32(1000)))
 			Expect(sys.Gid).To(Equal(uint32(1000)))
+		})
+	})
+
+	Describe("an opaque whiteout after files in the same layer", func() {
+		BeforeEach(func() {
+			server := httptest.NewServer(registry.New())
+			DeferCleanup(server.Close)
+
+			makeLayer := func(headers ...tar.Header) v1.Layer {
+				var buf bytes.Buffer
+				writer := tar.NewWriter(&buf)
+				for _, header := range headers {
+					Expect(writer.WriteHeader(&header)).To(Succeed())
+				}
+				Expect(writer.Close()).To(Succeed())
+				layer, err := tarball.LayerFromOpener(func() (io.ReadCloser, error) {
+					return io.NopCloser(bytes.NewReader(buf.Bytes())), nil
+				})
+				Expect(err).ToNot(HaveOccurred())
+				return layer
+			}
+
+			lower := makeLayer(tar.Header{Name: "opaque/lower", Mode: 0644})
+			upper := makeLayer(
+				tar.Header{Name: "opaque/upper", Mode: 0644},
+				tar.Header{Name: "opaque/.wh..wh..opq", Mode: 0644},
+				tar.Header{Name: "block", Typeflag: tar.TypeBlock, Mode: 0600, Devmajor: 7},
+				tar.Header{Name: "char", Typeflag: tar.TypeChar, Mode: 0600, Devmajor: 1, Devminor: 3},
+			)
+			image, err := mutate.AppendLayers(empty.Image, lower, upper)
+			Expect(err).ToNot(HaveOccurred())
+
+			req.Source.Repository = strings.TrimPrefix(server.URL, "http://") + "/image"
+			req.Source.Insecure = true
+			tag, err := name.NewTag(req.Source.Repository+":latest", name.Insecure)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(remote.Write(tag, image)).To(Succeed())
+			digest, err := image.Digest()
+			Expect(err).ToNot(HaveOccurred())
+			req.Version = resource.Version{Tag: tag.TagStr(), Digest: digest.String()}
+		})
+
+		It("removes only lower-layer files and skips device entries", func() {
+			Expect(actualErr).ToNot(HaveOccurred())
+			entries, err := os.ReadDir(rootfsPath("opaque"))
+			Expect(err).ToNot(HaveOccurred())
+			Expect(entries).To(HaveLen(1))
+			Expect(entries[0].Name()).To(Equal("upper"))
+			for _, device := range []string{"block", "char"} {
+				_, err := os.Lstat(rootfsPath(device))
+				Expect(err).To(MatchError(os.ErrNotExist))
+			}
 		})
 	})
 
